@@ -29,6 +29,17 @@ import type { Component } from "@earendil-works/pi-tui";
 import { codeToANSI } from "@shikijs/cli";
 import * as Diff from "diff";
 import {
+	BASH_DIFF_DETAILS_KEY,
+	type BashDiffFileEntry,
+	type BashDiffPayload,
+	capturePreBashSnapshot,
+	computePostBashDiff,
+	getBashDiffPayload,
+	isLikelyReadOnlyBashCommand,
+	MAX_BASH_DIFF_LINES_PER_FILE,
+	type PreBashSnapshot,
+} from "./bash-diff.js";
+import {
 	type ApplyPatchChange,
 	type ApplyPatchResult,
 	executeApplyPatch,
@@ -1373,7 +1384,13 @@ export default async function diffRendererExtension(pi: ExtensionAPI): Promise<v
 	// Resolve hunk separator style from env var
 	resolveSepStyle();
 
-	let createWriteTool: any, createEditTool: any, getMarkdownTheme: any, TextComponent: any, MarkdownComponent: any;
+	let createWriteTool: any,
+		createEditTool: any,
+		getMarkdownTheme: any,
+		TextComponent: any,
+		MarkdownComponent: any,
+		tuiTruncateToWidth: ((line: string, width: number, ellipsis?: string) => string) | undefined,
+		tuiVisibleWidth: ((line: string) => number) | undefined;
 	try {
 		const sdk = await import("@earendil-works/pi-coding-agent");
 		const tui = await import("@earendil-works/pi-tui");
@@ -1382,6 +1399,8 @@ export default async function diffRendererExtension(pi: ExtensionAPI): Promise<v
 		getMarkdownTheme = sdk.getMarkdownTheme;
 		TextComponent = tui.Text;
 		MarkdownComponent = tui.Markdown;
+		tuiTruncateToWidth = tui.truncateToWidth;
+		tuiVisibleWidth = tui.visibleWidth;
 	} catch (error) {
 		console.error(
 			`[pi-diff] failed to load Pi SDK dependencies: ${error instanceof Error ? error.message : String(error)}`,
@@ -2330,4 +2349,332 @@ export default async function diffRendererExtension(pi: ExtensionAPI): Promise<v
 			return text;
 		},
 	});
+
+	function formatBashDiffCollapsedSummary(payload: BashDiffPayload, theme: PiTheme): string {
+		if (payload.kind === "summary" && payload.note) {
+			return theme.fg("muted", payload.note);
+		}
+		const stats: string[] = [];
+		if (payload.totalAdded > 0) stats.push(theme.fg("success", `+${payload.totalAdded}`));
+		if (payload.totalRemoved > 0) stats.push(theme.fg("error", `-${payload.totalRemoved}`));
+		const fileWord = payload.totalFiles === 1 ? "file" : "files";
+		const countText = theme.fg("muted", `${payload.totalFiles} ${fileWord}`);
+		if (stats.length === 0) return countText;
+		return `${stats.join(" ")} ${theme.fg("muted", `(${payload.totalFiles} ${fileWord})`)}`;
+	}
+
+	function formatBashDiffFooter(payload: BashDiffPayload, theme: PiTheme): string {
+		const notes: string[] = [];
+		if (payload.omittedFiles > 0) {
+			notes.push(`+${payload.omittedFiles} more ${payload.omittedFiles === 1 ? "file" : "files"} omitted`);
+		}
+		if (payload.ignoredFiles) {
+			notes.push(`${payload.ignoredFiles} ignored`);
+		}
+		if (payload.binaryFiles) {
+			notes.push(`${payload.binaryFiles} binary`);
+		}
+		if (payload.oversizeFiles) {
+			notes.push(`${payload.oversizeFiles} oversize`);
+		}
+		return notes.length > 0 ? theme.fg("muted", `… ${notes.join(", ")}`) : "";
+	}
+
+	function formatBashDiffFileBadge(status: BashDiffFileEntry["status"], theme: PiTheme): string {
+		if (status === "added") return `${theme.fg("success", "new")} `;
+		if (status === "deleted") return `${theme.fg("error", "del")} `;
+		return "";
+	}
+
+	function mergeBashDiffDetails(existingDetails: unknown, payload: BashDiffPayload): Record<string, unknown> {
+		if (existingDetails && typeof existingDetails === "object" && !Array.isArray(existingDetails)) {
+			return { ...(existingDetails as Record<string, unknown>), [BASH_DIFF_DETAILS_KEY]: payload };
+		}
+		return { [BASH_DIFF_DETAILS_KEY]: payload };
+	}
+
+	function registerBashDiffSupport(): void {
+		const inFlightToolCalls = new Set<string>();
+		const preBashSnapshots = new Map<string, { snap: PreBashSnapshot; command: string }>();
+		const concurrentOverlapIds = new Set<string>();
+		const MAX_PENDING_SNAPSHOTS = 32;
+
+		const resetTracking = (): void => {
+			inFlightToolCalls.clear();
+			preBashSnapshots.clear();
+			concurrentOverlapIds.clear();
+		};
+
+		const markOverlapForAllInFlight = (incomingId: string): void => {
+			concurrentOverlapIds.add(incomingId);
+			preBashSnapshots.delete(incomingId);
+			for (const activeId of inFlightToolCalls) {
+				concurrentOverlapIds.add(activeId);
+				preBashSnapshots.delete(activeId);
+			}
+		};
+
+		const hasOtherActiveCall = (toolCallId: string): boolean => {
+			if (concurrentOverlapIds.has(toolCallId)) return true;
+			for (const activeId of inFlightToolCalls) {
+				if (activeId !== toolCallId) return true;
+			}
+			return false;
+		};
+
+		if (typeof pi.on === "function") {
+			pi.on("session_start", resetTracking);
+			pi.on("before_agent_start", resetTracking);
+			pi.on("agent_end", resetTracking);
+
+			pi.on("tool_execution_start", (event: any) => {
+				try {
+					if (!event?.toolCallId || event.parentToolCallId) return;
+					if (inFlightToolCalls.size > 0 && !inFlightToolCalls.has(event.toolCallId)) {
+						markOverlapForAllInFlight(event.toolCallId);
+					}
+					inFlightToolCalls.add(event.toolCallId);
+				} catch {
+					// Fail open — never break tool execution lifecycle.
+				}
+			});
+
+			pi.on("tool_execution_end", (event: any) => {
+				try {
+					if (!event?.toolCallId || event.parentToolCallId) return;
+					inFlightToolCalls.delete(event.toolCallId);
+					preBashSnapshots.delete(event.toolCallId);
+					concurrentOverlapIds.delete(event.toolCallId);
+				} catch {
+					// Fail open.
+				}
+			});
+
+			const hasOtherPendingSnapshot = (toolCallId: string): boolean => {
+				for (const pendingId of preBashSnapshots.keys()) {
+					if (pendingId !== toolCallId) return true;
+				}
+				return false;
+			};
+
+			pi.on("tool_call", async (event: any, ctx: any) => {
+				try {
+					if (!event || event.toolName !== "bash" || event.parentToolCallId || !event.toolCallId) {
+						return undefined;
+					}
+					if (hasOtherActiveCall(event.toolCallId) || hasOtherPendingSnapshot(event.toolCallId)) {
+						markOverlapForAllInFlight(event.toolCallId);
+						for (const pendingId of preBashSnapshots.keys()) {
+							concurrentOverlapIds.add(pendingId);
+						}
+						preBashSnapshots.clear();
+						return undefined;
+					}
+					const command = typeof event.input?.command === "string" ? event.input.command : "";
+					if (!command || isLikelyReadOnlyBashCommand(command)) {
+						return undefined;
+					}
+					const targetCwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : cwd;
+					const snap = await capturePreBashSnapshot(targetCwd);
+					if (!snap) return undefined;
+					if (hasOtherActiveCall(event.toolCallId) || hasOtherPendingSnapshot(event.toolCallId)) {
+						markOverlapForAllInFlight(event.toolCallId);
+						for (const pendingId of preBashSnapshots.keys()) {
+							concurrentOverlapIds.add(pendingId);
+						}
+						preBashSnapshots.clear();
+						return undefined;
+					}
+					if (preBashSnapshots.size >= MAX_PENDING_SNAPSHOTS) {
+						preBashSnapshots.clear();
+					}
+					preBashSnapshots.set(event.toolCallId, { snap, command });
+				} catch {
+					// Fail open — emitToolCall does not catch throws.
+				}
+				return undefined;
+			});
+
+			pi.on("tool_result", async (event: any) => {
+				const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
+				if (!event || event.toolName !== "bash" || event.parentToolCallId || !toolCallId) {
+					return undefined;
+				}
+				const pending = preBashSnapshots.get(toolCallId);
+				preBashSnapshots.delete(toolCallId);
+				if (!pending) return undefined;
+
+				const addedDuringResult = !inFlightToolCalls.has(toolCallId);
+				if (addedDuringResult) inFlightToolCalls.add(toolCallId);
+				try {
+					if (hasOtherActiveCall(toolCallId)) return undefined;
+					const payload = await computePostBashDiff(pending.snap, pending.command);
+					if (!payload || hasOtherActiveCall(toolCallId)) return undefined;
+					// Return ONLY details — never touch content (which would drop structuredContent).
+					return { details: mergeBashDiffDetails(event.details, payload) };
+				} catch {
+					return undefined;
+				} finally {
+					if (addedDuringResult) {
+						inFlightToolCalls.delete(toolCallId);
+						concurrentOverlapIds.delete(toolCallId);
+					}
+				}
+			});
+		}
+
+		if (typeof pi.registerToolRenderer !== "function") return;
+
+		pi.registerToolRenderer((toolName, next) => {
+			const base = next();
+			if (toolName !== "bash") return base;
+			return {
+				...base,
+				renderResult(result: any, options: any, theme: any, ctx: any) {
+					const state = ((ctx && typeof ctx === "object" ? ctx.state : undefined) ?? {}) as Record<string, unknown>;
+					const renderBase = (): Component => {
+						if (base?.renderResult) {
+							const baseCtx = { ...ctx, lastComponent: state.__piDiffBashBaseComp as Component | undefined };
+							const comp = base.renderResult(result, options, theme, baseCtx);
+							state.__piDiffBashBaseComp = comp;
+							return comp;
+						}
+						const fallback =
+							(state.__piDiffBashBaseComp as { setText?: (t: string) => void } | undefined) ??
+							new TextComponent("", 0, 0);
+						const raw = Array.isArray(result?.content)
+							? result.content
+									.map((item: any) => (typeof item?.text === "string" ? item.text : ""))
+									.filter(Boolean)
+									.join("\n")
+							: "";
+						fallback.setText?.(raw);
+						state.__piDiffBashBaseComp = fallback;
+						return fallback as Component;
+					};
+
+					const payload = getBashDiffPayload(result?.details);
+					if (!payload || options?.isPartial) {
+						return renderBase();
+					}
+
+					const baseComp = renderBase();
+					const expanded = Boolean(options?.expanded);
+
+					// Collapsed: strictly synchronous 1-line plain-fg summary (safe for pi-pretty grouping & caching).
+					if (!expanded) {
+						const summary = formatBashDiffCollapsedSummary(payload, theme);
+						const sep = theme.fg("muted", " · ");
+						const suffix = `${sep}${summary}`;
+						const trailingSpaceBeforeSgr = new RegExp(` +((?:${String.fromCharCode(27)}\\[[0-9;]*m)*)$`);
+						const trimTrailingSpaces = (line: string): string => {
+							let current = line;
+							while (true) {
+								const next = current.replace(trailingSpaceBeforeSgr, "$1");
+								if (next === current) return current;
+								current = next;
+							}
+						};
+						const measureWidth = (line: string): number =>
+							tuiVisibleWidth ? tuiVisibleWidth(line) : strip(line).length;
+						const clipToWidth = (line: string, maxWidth: number): string => {
+							const safeWidth = Math.max(1, maxWidth);
+							if (tuiTruncateToWidth) return tuiTruncateToWidth(line, safeWidth, "…");
+							return measureWidth(line) > safeWidth ? `${strip(line).slice(0, Math.max(0, safeWidth - 1))}…` : line;
+						};
+						return {
+							render(width: number): string[] {
+								const safeWidth = Math.max(1, width);
+								const baseLines = baseComp.render(safeWidth);
+								if (baseLines.length === 0) return [clipToWidth(summary, safeWidth)];
+								if (baseLines.length === 1) {
+									// pi-tui Text pads lines to full width with trailing spaces; trim those before appending.
+									const baseLine = trimTrailingSpaces(baseLines[0]);
+									const baseWidth = measureWidth(baseLine);
+									if (baseWidth === 0) return [clipToWidth(summary, safeWidth)];
+									const suffixWidth = measureWidth(suffix);
+									if (baseWidth + suffixWidth <= safeWidth) {
+										return [`${baseLine}${suffix}`];
+									}
+									if (safeWidth > suffixWidth + 4) {
+										return [`${clipToWidth(baseLine, safeWidth - suffixWidth)}${suffix}`];
+									}
+									return [clipToWidth(summary, safeWidth)];
+								}
+								return [...baseLines, clipToWidth(summary, safeWidth)];
+							},
+							invalidate() {
+								baseComp.invalidate?.();
+							},
+						};
+					}
+
+					// Expanded: isolate diff component and render per-file Shiki split/unified diffs below bash output.
+					const diffComp = getWidthAwareText(state.__piDiffBashDiffComp as Component | undefined);
+					state.__piDiffBashDiffComp = diffComp;
+					clearToolHeaderBg(diffComp);
+
+					const summaryLine = formatBashDiffCollapsedSummary(payload, theme);
+					const footerLine = formatBashDiffFooter(payload, theme);
+
+					if (payload.kind === "summary" || payload.files.length === 0) {
+						diffComp.__piDiffTask = undefined;
+						diffComp.setText(footerLine ? `${summaryLine}\n${footerLine}` : summaryLine);
+					} else {
+						const themeKey = sharedThemeCacheKey(theme);
+						const colors = resolvePreviewDiffColors(theme);
+						const fileSig = payload.files
+							.map((file) => `${file.path}:${file.status}:${file.diff.lines.length}:${file.truncatedLines ?? 0}`)
+							.join("|");
+						const fallbackText = footerLine ? `${summaryLine}\n${footerLine}` : summaryLine;
+						diffComp.__piDiffTask = {
+							placeholder: `${summaryLine}\n${padDiffBody(theme.fg("muted", "rendering diff…"))}`,
+							fallback: fallbackText,
+							invalidate: ctx?.invalidate,
+							key: (width: number) =>
+								`bash:${themeKey}:${width}:${payload.totalFiles}:${payload.totalAdded}:${payload.totalRemoved}:${fileSig}`,
+							render: async (width: number) => {
+								const sections: string[] = [];
+								for (const file of payload.files) {
+									const badge = formatBashDiffFileBadge(file.status, theme);
+									const meta = `${badge}${formatToolHeaderPath(theme, file.path)}${TOOL_RESULT_INDENT}${summarizeThemed(file.added, file.removed, theme)}`;
+									const header = formatToolFrameHeader({ meta, width, topPad: 0, bottomPad: 0 });
+									const body = await renderPaddedCompactDiff(
+										file.diff,
+										detectDiffLanguage(file.path),
+										MAX_BASH_DIFF_LINES_PER_FILE,
+										colors,
+										width,
+									);
+									let block = `${header}\n${body}`;
+									if (file.truncatedLines) {
+										block += `\n${bgLine(theme.fg("muted", `  … ${file.truncatedLines} more diff lines truncated`), width)}`;
+									}
+									sections.push(block);
+								}
+								if (footerLine) {
+									sections.push(bgLine(footerLine, width));
+								}
+								return sections.join("\n");
+							},
+						};
+					}
+
+					return {
+						render(width: number): string[] {
+							return [...baseComp.render(width), ...diffComp.render(width)];
+						},
+						invalidate() {
+							baseComp.invalidate?.();
+							diffComp.invalidate?.();
+						},
+					};
+				},
+			};
+		});
+	}
+
+	if (!disabledTools.has("bash")) {
+		registerBashDiffSupport();
+	}
 }

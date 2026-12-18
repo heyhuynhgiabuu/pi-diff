@@ -78,10 +78,14 @@ describe("loadPiDiffConfig", () => {
 
 	it("keeps only supported disabled tools", () => {
 		const configPath = join(tmpDir, "pi-diff.json");
-		writeFileSync(configPath, JSON.stringify({ disabledTools: ["apply_patch", "bash", "edit"] }), "utf-8");
+		writeFileSync(
+			configPath,
+			JSON.stringify({ disabledTools: ["apply_patch", "unknown_tool", "bash", "edit"] }),
+			"utf-8",
+		);
 
 		const config = loadPiDiffConfig(tmpDir) as { disabledTools?: string[] };
-		expect(config.disabledTools).toEqual(["apply_patch", "edit"]);
+		expect(config.disabledTools).toEqual(["apply_patch", "bash", "edit"]);
 	});
 
 	it("reads color overrides from config", () => {

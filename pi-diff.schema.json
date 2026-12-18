@@ -6,9 +6,9 @@
 	"type": "object",
 	"properties": {
 		"disabledTools": {
-			"description": "pi-diff tools to omit. Disabling write or edit restores Pi's built-in tool.",
+			"description": "pi-diff tools to omit. Disabling write or edit restores Pi's built-in tool; disabling bash turns off bash diff rendering.",
 			"type": "array",
-			"items": { "type": "string", "enum": ["write", "edit", "apply_patch"] },
+			"items": { "type": "string", "enum": ["write", "edit", "apply_patch", "bash"] },
 			"uniqueItems": true,
 			"default": []
 		},

@@ -4,6 +4,15 @@ All notable changes to `@heyhuynhgiabuu/pi-diff` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] — 2026-12-18
+
+### Added
+
+- **Per-call `bash` diff rendering** — captures git worktree snapshots around top-level `bash` tool calls (`tool_call` + `tool_result` with `GIT_OPTIONAL_LOCKS=0`), attaches a compact `details.__piDiff` payload without touching `content` (preserving `structuredContent`), and renders diffs through `pi.registerToolRenderer("bash")`.
+- **Delta-only dirty tracking & noise suppression** — diffs only edits made during the current `bash` call (even on already-dirty files), skips untouched pre-dirty files, skips obvious read-only commands via a conservative quote-aware fast-path, suppresses pure `git commit`, branch switches, resets, lockfiles, generated/vendor directories, binary files, oversize blobs (`git cat-file -s`), parallel overlapping tool calls, and nested `parentToolCallId` calls, while still diffing combined edit+commit commands.
+- **Bounded JSONL & TUI rendering** — caps payloads at bulk `>20` files (summary mode), 5 diffed files, 120 diff lines per file, and `48 KiB` serialized JSON without storing full `oldContent`/`newContent`. Collapsed mode renders a synchronous 1-line foreground-only summary safe for `pi-tui` `Text` padding and `pi-pretty` `claudecode` grouping; expanded mode isolates `lastComponent` and renders per-file Shiki split/unified diffs.
+- **`disabledTools: ["bash"]` opt-out** — adds `"bash"` to `PI_DIFF_TOOL_NAMES` and `pi-diff.schema.json` so users can disable bash diff hooks and rendering via `pi-diff.json`.
+
 ## [0.9.3] — 2026-10-08
 
 ### Changed
